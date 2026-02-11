@@ -1,0 +1,21 @@
+SD_MODEL_NAME = "Manojb/stable-diffusion-2-1-base"
+NEG_PROMPT_MODEL = "llama3.1"
+EVAL_MODEL = "gemma3:4b"
+RUNS_PER_IMAGE = 100
+HF_DATASET = "SargeZT/coco-stuff-captioned"
+SAVE_BAD_IMAGES = False
+
+N_INCREASE_THRESHOLD = 0.2
+OUTPUT_BASE_PATH = f"test_outputs_nway_{EVAL_MODEL}_{N_INCREASE_THRESHOLD}"
+
+INITIAL_SAMPLE_SIZE = 100
+
+# Optimization params
+MAX_ITER = 20
+OPTIM_STEPS = 20
+INIT_STRENGTH = 0.5
+INIT_CFG = 7.5
+STRENGTH_STEP = 0.1
+CFG_STEP = 1.0
+STRENGTH_RANGE = (0.3, 0.8)
+CFG_RANGE = (2.0, 12.0)
