@@ -3,7 +3,7 @@ import io
 import base64
 import os
 from PIL import Image
-from config import OUTPUT_BASE_PATH, N_INCREASE_THRESHOLD
+from config import N_INCREASE_THRESHOLD
 from torchvision.transforms import Resize
 
 def count_image_lines(file_path):
@@ -34,22 +34,22 @@ def encode_image(image: Image.Image) -> str:
     image.save(buffered, format="JPEG")
     return base64.b64encode(buffered.getvalue()).decode("utf-8")
 
-def concatenate_images_pil(images: list[Image.Image]) -> Image.Image:
-    """
-    Concatenates a list of PIL images into a single image
-    """
-    min_height = min(img.height for img in images)
-    resized = [img.resize((int(img.width * min_height / img.height), min_height), Image.LANCZOS) for img in images]
-    total_width = sum(img.width for img in resized)
-    concat_img = Image.new("RGB", (total_width, min_height))
-    x = 0
-    for idx, img in enumerate(resized):
-        concat_img.paste(img, (x, 0))
-        x += img.width
-        img.save(os.path.join(OUTPUT_BASE_PATH, f"img{idx}.jpg"))
-    concat_img.save(os.path.join(OUTPUT_BASE_PATH, "concat.jpg"))
+# def concatenate_images_pil(images: list[Image.Image]) -> Image.Image:
+#     """
+#     Concatenates a list of PIL images into a single image
+#     """
+#     min_height = min(img.height for img in images)
+#     resized = [img.resize((int(img.width * min_height / img.height), min_height), Image.LANCZOS) for img in images]
+#     total_width = sum(img.width for img in resized)
+#     concat_img = Image.new("RGB", (total_width, min_height))
+#     x = 0
+#     for idx, img in enumerate(resized):
+#         concat_img.paste(img, (x, 0))
+#         x += img.width
+#         img.save(os.path.join(OUTPUT_BASE_PATH, f"img{idx}.jpg"))
+#     concat_img.save(os.path.join(OUTPUT_BASE_PATH, "concat.jpg"))
     
-    return concat_img
+#     return concat_img
 
 def letter_options(n):
     """

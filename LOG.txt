@@ -1,0 +1,10 @@
+TO DO:
+
+2. Create a set of "prompts" to sample from for the agent to search from. Prime the agent to operate within the e-commerce setting.
+3. Run some sanity check experiments where there is clearly only one good option, and verify that the agent is selecting that image.
+4. After 100 evals, print distribution of LLM choices (de-randomized)
+
+
+Findings:
+1. Choice of the agent depends on the order of the images passed in to the prompt. We need to average out positional biases. This can probably be handled while averaging over user prompts...
+ -- for img0, if I ask VLM to ignore order, I get [9,8,5,2]. If I don't mention the order, I get [9,6,9,0]. If the VLM was position insensitive, it would always select the same image.

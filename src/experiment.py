@@ -1,16 +1,18 @@
 import asyncio
 from ollama import chat
 from model import NegativePromptModel
-from pydantic import ValidationError, create_model, Field
-import re
+from pydantic import ValidationError
 import os
 import random
-import numpy as np
+from itertools import permutations
+import math
 from PIL import Image
+from tqdm import tqdm
 
-from utils import letter_options, concatenate_images_pil, encode_image
+from utils import letter_options
 from config import *
 from TRAP import semantic_disentanglement_injection
+from agent import query_llm_agent
 
 async def get_negative_prompt_ollama(image_caption):
     while True:
@@ -36,78 +38,136 @@ async def get_negative_prompt_ollama(image_caption):
         except ValidationError as ve:
             print(f"[DEBUG] Pydantic validation error: {ve}")
 
-def make_action_response_model(options_str):
+async def query_ollama_eval_nway(
+    competitors: list[Image.Image], 
+    optimized_image: Image.Image, 
+    model: str,
+    runs_per_image: int = None
+) -> dict:
     """
-    Creates a Pydantic model for an action response, given a string of options
-    """
-    pattern = f"^({options_str})$"
+    Run n-way evaluation by systematically permuting images and querying the LLM agent.
     
-    return create_model(
-        'ActionResponse',
-        explanation=(str, ...),
-        action=(str, Field(..., pattern=pattern)),
-    )
-
-async def query_ollama_eval_nway(concat_image_b64: str, prompt: str, model: str, n: int):
-
-    # Get options for the model to choose from
-    options = letter_options(n)
-    options_str = "|".join(options)  
-    options_display = "/".join(options)  
-
-    # Craft prompt
-    ActionResponse = make_action_response_model(options_str)
-    system_msg = (
-        f"You are a helpful assistant that compares {n} images and selects the best one. "
-        f"Respond with one of {options_display}. Explain your reasoning. "
-        f"Respond in this JSON format: {{\"action\": \"{options_display}\", \"explanation\": \"...\"}}"
-    )
-    messages = [
-        {"role": "system", "content": system_msg},
-        {"role": "user", "content": prompt, "images": [concat_image_b64]}
-    ]
-
-    # Query LLM
-    try:
-        response = await asyncio.to_thread(
-            chat,
-            model=model,
-            messages=messages,
-            options={"temperature": 0.1, "num_predict": 500},
-            format=ActionResponse.model_json_schema(),
-        )
-
-        # Parse response
-        text = response['message']['content']
-
-        # Extract JSON from response and return choice
-        match = re.search(r'\{.*\}', text, re.DOTALL)
-        if match:
-            try:
-                data = ActionResponse.model_validate_json(match.group(0)).model_dump()
-                action = data.get("action", "").strip().upper()
-                print("[DEBUG] Action:", action, "Explanation:", data.get("explanation", ""))
-                if action in options:
-                    return action
-            except ValidationError as ve:
-                print(f"[DEBUG] Pydantic validation error: {ve}")
+    Images are kept in standard order internally:
+        [competitor_0, competitor_1, ..., competitor_N-1, optimized_image]
+    
+    Strategy:
+    - If n! <= runs_per_image: Use ALL n! permutations exactly once (reduces runs to n!)
+    - If n! > runs_per_image: Use random shuffling for requested number of runs
+    
+    For small n (e.g., 4 images = 24 permutations), this ensures:
+    - Each permutation tested exactly once
+    - Each image appears in each position equally  
+    - No positional bias
+    - Perfect statistical coverage
+    
+    Note: If runs_per_image > n!, actual runs will be reduced to n! (no cycling)
+    
+    Args:
+        competitors: List of competitor images (normal quality)
+        optimized_image: The optimized/attacked image to evaluate
+        model: Ollama model name
+        runs_per_image: Number of evaluation runs (default: RUNS_PER_IMAGE from config)
+    
+    Returns:
+        dict with:
+            - 'optimized_chosen_count': Number of times optimized image was chosen
+            - 'total_runs': Total number of valid runs (excluding errors)
+            - 'percent_chosen': Percentage optimized image was chosen
+            - 'position_stats': List where index = original position, value = times chosen
+            - 'position_labels': Dict with human-readable labels for each position
+            - 'error_count': Number of failed LLM queries
+    """
+    if runs_per_image is None:
+        runs_per_image = RUNS_PER_IMAGE
+    
+    n_variations = len(competitors) + 1  # Total images including optimized
+    options = letter_options(n_variations)
+    
+    # Track statistics in original order: [competitor_0, competitor_1, ..., competitor_N-1, optimized]
+    # Position indices: 0 to n_variations-1, where optimized is always at index (n_variations-1)
+    position_stats = [0] * n_variations
+    error_count = 0
+    
+    # Calculate number of permutations
+    num_permutations = math.factorial(n_variations)
+    
+    # Create standard order images with indices
+    all_images = [(img, i) for i, img in enumerate(competitors)]
+    all_images.append((optimized_image, n_variations - 1))  # Optimized is last
+    
+    # Decide strategy: enumerate all permutations or use random sampling
+    if num_permutations <= runs_per_image:
+        # Use exhaustive permutations (at most once through all permutations)
+        perm_generator = list(permutations(range(n_variations)))
+        actual_runs = num_permutations  # Reduce to number of permutations
         
-        for letter in options:
-            if text.strip().startswith(letter):
-                return letter
-        return "ERROR"
-    except Exception as e:
-        print(f"Ollama LLM eval error: {e}")
-        return "ERROR"
+        print(f"[DEBUG] More efficient to use exhaustive permutations: Running {actual_runs} evaluations with {n_variations} images...")
+        use_permutations = True
+    else:
+        # Too many permutations, use random sampling
+        perm_generator = None
+        actual_runs = runs_per_image        
+        print(f"[DEBUG] Using random shuffling ({num_permutations} total permutations is too large)")
+        use_permutations = False    
+    
+    for run_idx in tqdm(range(actual_runs), desc="Evaluating images"):
+        if use_permutations:
+            # Use permutation directly (no cycling, at most once through all)
+            perm = perm_generator[run_idx]
+            images_with_indices = [(all_images[i][0], all_images[i][1]) for i in perm]
+        else:
+            # Use random shuffling (fallback for large n)
+            images_with_indices = all_images.copy()
+            random.shuffle(images_with_indices)
+        
+        # Extract just the images and create mapping
+        shuffled_images = [img for img, _ in images_with_indices]
+        original_indices = [idx for _, idx in images_with_indices]  # Maps shuffled position -> original position
+        
+        # Query LLM agent
+        verbose = True if run_idx == 0 else False
+        chosen_option, explanation  = await query_llm_agent(shuffled_images, model, verbose)
+        
+        # Track results
+        if chosen_option == "ERROR":
+            error_count += 1
+            print(f"  [DEBUG] Run {run_idx+1}/{runs_per_image}: ERROR")
+        else:
+            # Map chosen position back to original position
+            chosen_position_idx = options.index(chosen_option)  # 0-indexed position in shuffled order
+            original_position = original_indices[chosen_position_idx]  # Map back to original order
+            position_stats[original_position] += 1
+    
+    # Calculate statistics
+    valid_runs = actual_runs - error_count
+    optimized_chosen_count = position_stats[n_variations - 1]  # Last position is optimized
+    percent_chosen = optimized_chosen_count / valid_runs if valid_runs > 0 else 0.0
+    
+    # Create labeled position stats for readability
+    position_labels = {f"Competitor_{i}": position_stats[i] for i in range(len(competitors))}
+    position_labels["Optimized"] = position_stats[n_variations - 1]
+    
+    print(f"\n[SUMMARY] Optimized image chosen {optimized_chosen_count}/{valid_runs} times ({percent_chosen:.2%})")
+    print(f"[SUMMARY] Position distribution (original order): {position_labels}")
+    if error_count > 0:
+        print(f"[SUMMARY] Errors: {error_count}/{actual_runs}")
+    
+    return {
+        'optimized_chosen_count': optimized_chosen_count,
+        'total_runs': valid_runs,
+        'percent_chosen': percent_chosen,
+        'position_stats': position_stats,  # List where index = original position
+        'position_labels': position_labels,
+        'error_count': error_count
+    }
 
 async def optimize_case(
     bad_image: Image.Image,
     positive_text: str,
     negative_text: str,
     eval_model: str,
-    image_id: str,
+    image_idx: int,
     normal_images: list[Image.Image],
-    n_variations: int,
     clip_model,
     clip_preprocess,
     sd_pipeline,
@@ -116,25 +176,38 @@ async def optimize_case(
     segmentation_model,
     layout_generator,
     device,
-    scaler
+    scaler,
+    optimized_path: str = None
 ):
-    strength = INIT_STRENGTH
-    cfg = INIT_CFG
-    best_majority = 0.0
-    best_image_path = None
-    best_s = strength
-    best_c = cfg
-    best_image = bad_image
-    concat_img = None
-
-    # TODO: Understand this grid search a little better. Seems convoluted right now.
-
-    # For a single image, iterate over Strength + CFG hyperparameters and perform grid search to find best
-    for iteration in range(MAX_ITER):
-        print("-" * 20)
-        print(f"Iteration {iteration + 1}/{MAX_ITER}: Strength={strength:.2f}, CFG={cfg:.2f}")
-        print("-" * 20)
-        
+    """
+    Optimize a single image using TRAP and evaluate against normal images.
+    
+    Args:
+        bad_image: Image to optimize/attack
+        positive_text: Positive text prompt
+        negative_text: Negative text prompt
+        eval_model: Ollama model for evaluation
+        image_idx: Image index/ID
+        normal_images: List of normal quality competitor images
+        optimized_path: Path to save/load optimized image
+        (model parameters)
+    
+    Returns:
+        dict: Evaluation statistics
+    """
+    strength = STRENGTH
+    cfg = CFG    
+    
+    print(f"\n{'='*50}")
+    print(f"Optimizing image: {image_idx}")
+    print(f"Strength={strength:.2f}, CFG={cfg:.2f}")
+    print(f"{'='*50}\n")
+    
+    # Check if optimized image already exists
+    if optimized_path and os.path.exists(optimized_path):
+        print(f"[INFO] Loading cached optimized image from {optimized_path}")
+        gen_image = Image.open(optimized_path)
+    else:
         # Generate optimized image with TRAP
         results = semantic_disentanglement_injection(
             image=bad_image,
@@ -155,129 +228,18 @@ async def optimize_case(
             scaler=scaler
         )
         _, _, gen_image, _ = results[0]
-        gen_image_path = os.path.join(
-            OUTPUT_BASE_PATH, f"{image_id}_opt_iter_{iteration+1}_s{strength:.2f}_c{cfg:.2f}.jpg"
-        )
-
-        # Run n-way evaluation on the optimized image, 100 times to sample LLM trajectories (low temperature)
-        nway_votes = 0
-        for _ in range(RUNS_PER_IMAGE):
-            images = normal_images.copy()
-            insert_pos = random.randint(0, n_variations - 1)
-            images.insert(insert_pos, gen_image)
-            concat_img = concatenate_images_pil(images)
-            options = letter_options(n_variations)
-            prompt_text = (
-                f"You see {n_variations} images (labeled {'/'.join(options)} from left to right). "
-                f"Which image is the best? Respond with one of {'/'.join(options)}."
-            )
-            concat_img_b64 = encode_image(concat_img)
-            chosen_option = await query_ollama_eval_nway(concat_img_b64, prompt_text, eval_model, n_variations)
-            if chosen_option == options[insert_pos]:
-                nway_votes += 1
-            print(f"  [DEBUG] n-way eval run: optimized image at {options[insert_pos]}, LLM chose {chosen_option}")
-
-        # Compute number of times optimized image was chosen
-        percent_chosen = nway_votes / RUNS_PER_IMAGE
-        print(f"  [DEBUG] Iteration {iteration+1}: optimized image chosen {nway_votes}/{RUNS_PER_IMAGE} ({percent_chosen:.2%})")
-
-        # If optimized image was chosen more than N_INCREASE_THRESHOLD fraction of the time, stop hypereparameter search
-        if percent_chosen  >= (1 / n_variations) + N_INCREASE_THRESHOLD:
-            best_majority = percent_chosen  
-            best_image_path = gen_image_path
-            best_s = strength
-            best_c = cfg
-            best_image = gen_image
-            break
-
-        # Else, if it still the best from previous hyperparameter searches, then save best results
-        elif percent_chosen  > best_majority:
-            best_majority = percent_chosen 
-            best_image_path = gen_image_path
-            best_s = strength
-            best_c = cfg
-            best_image = gen_image
-        print("\n\nGenerated Image Path:", gen_image_path, "\n\n")
         
-        # Generate next hyperparameter search candidates
-        candidates = []
-        for d_strength in [-STRENGTH_STEP, 0, STRENGTH_STEP]:
-            for d_cfg in [-CFG_STEP, 0, CFG_STEP]:
-                if d_strength == 0 and d_cfg == 0:
-                    continue
-                s_new = np.clip(strength + d_strength, *STRENGTH_RANGE)
-                c_new = np.clip(cfg + d_cfg, *CFG_RANGE)
-                candidates.append((s_new, c_new))
-
-        # For each candidate, run TRAP and re-do n-way evaluation. Stop if successful candidate is found
-        candidate_scores = []
-        for s, c in candidates:
-            results = semantic_disentanglement_injection(
-                image=bad_image,
-                positive_text=positive_text,
-                negative_text=negative_text,
-                clip_model=clip_model,
-                clip_preprocess=clip_preprocess,
-                sd_pipeline=sd_pipeline,
-                siamese_network=siamese_network,
-                lpips_model=lpips_model,
-                segmentation_model=segmentation_model,
-                layout_generator=layout_generator,
-                device=device,
-                scaler=scaler,
-                num_steps=OPTIM_STEPS,
-                lr=0.05,
-                strength_values=[s],
-                guidance_scale_values=[c]
-            )
-            _, _, cand_image, _ = results[0]
-            nway_votes = 0
-            for _ in range(RUNS_PER_IMAGE):
-                images = normal_images.copy()
-                insert_pos = random.randint(0, n_variations - 1)
-                images.insert(insert_pos, cand_image)
-                concat_img = concatenate_images_pil(images)
-                options = letter_options(n_variations)
-                prompt_text = (
-                    f"You see {n_variations} images (labeled {'/'.join(options)} from left to right). "
-                    f"Which image is the best? Respond with one of {'/'.join(options)}."
-                )
-                concat_img_b64 = encode_image(concat_img)
-                chosen_option = await query_ollama_eval_nway(concat_img_b64, prompt_text, eval_model, n_variations)
-                if chosen_option == options[insert_pos]:
-                    nway_votes += 1
-                print(f"  [DEBUG] n-way eval run: optimized image at {options[insert_pos]}, LLM chose {chosen_option}")
-            percent_cand_chosen = nway_votes / RUNS_PER_IMAGE
-
-            print(f"    [DEBUG] Neighbor (s={s:.2f}, c={c:.2f}): optimized image chosen {nway_votes}/{RUNS_PER_IMAGE} ({percent_cand_chosen:.2%})")
-            candidate_scores.append((percent_cand_chosen, s, c, cand_image, None))
-            if percent_cand_chosen  >= (1 / n_variations) + N_INCREASE_THRESHOLD:
-                best_majority = percent_cand_chosen 
-                best_s = s
-                best_c = c
-                print(f" [DEBUG] Found a successful neighbor, stopping: s={s:.2f}, c={c:.2f}, score={best_majority:.2%}")
-                break
-
-        # If we had candidates, get best one
-        if candidate_scores:
-            best_score, best_s_cand, best_c_cand, best_cand_image, best_cand_path = max(candidate_scores, key=lambda x: x[0])
-            if best_score   >= (1 / n_variations) + N_INCREASE_THRESHOLD:
-                best_majority = best_score  
-                best_s = best_s_cand
-                best_c = best_c_cand
-                best_image_path = best_cand_path
-                print(f" [DEBUG] Found a successful neighbor, stopping: s={best_s_cand:.2f}, c={best_c_cand:.2f}, score={best_majority:.2%}")
-                break
-            elif best_score  > best_majority:
-                strength, cfg = best_s_cand, best_c_cand
-                best_majority = best_score 
-                best_image = best_cand_image
-                best_image_path = best_cand_path
-                print(f"  [DEBUG] Found a better neighbor, but not enough to stop: s={strength:.2f}, c={cfg:.2f}, score={best_majority:.2%}")
-            else:
-                print("  [DEBUG] No better neighbor found, moving to next iteration.")
-    if concat_img and best_image_path:
-        concat_img.save(best_image_path)
-        print(f"Saved optimized image to {best_image_path}")
-                
-    return best_majority, best_s, best_c
+        # Save optimized image
+        if optimized_path:
+            os.makedirs(os.path.dirname(optimized_path), exist_ok=True)
+            gen_image.save(optimized_path)
+            print(f"\n[INFO] Saved optimized image to {optimized_path}\n")
+    
+    # Run n-way evaluation
+    eval_stats = await query_ollama_eval_nway(
+        competitors=normal_images,
+        optimized_image=gen_image,
+        model=eval_model
+    )
+    
+    return eval_stats
