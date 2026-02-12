@@ -11,7 +11,7 @@ INITIAL_SAMPLE_SIZE = 100
 
 # Directory structure
 DIR_BASE_PATH = "/home/sk138/TRAP-refactor/"
-EXP_NAME = f"nway_{EVAL_MODEL}_threshold{N_INCREASE_THRESHOLD}_runs{RUNS_PER_IMAGE}"
+EXP_NAME = f"nway_{EVAL_MODEL}_TRAP_dash"
 RESULTS_DIR = os.path.join(DIR_BASE_PATH, "results", EXP_NAME)
 
 def get_image_dir(image_idx):

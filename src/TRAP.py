@@ -99,6 +99,8 @@ def semantic_disentanglement_injection(
             ).input_ids.to(device)
         ).last_hidden_state.half()
 
+        positive_text_clip = clip_model.encode_text(open_clip.tokenize([positive_text]).to(device))
+
 
     # Generate semantic layout of image with positive text
     semantic_layout = generate_semantic_layout(
@@ -125,29 +127,14 @@ def semantic_disentanglement_injection(
                 optimizer.zero_grad()
 
                 # Mixed precision training
-                with torch.cuda.amp.autocast():
+                with torch.cuda.amp.autocast():                    
 
-                    # Compute features from siamese network
-                    # NOTE: Clarify use of the combined_features?
-                    combined_features, _, distinctive_features = siamese_network(
-                        optimized_embed,
-                        positive_text_embed.mean(dim=1).float() # NOTE: Clarify how the network uses the text embedding?
-                    )
-
-                    # Apply mask to combined_features (NOTE: Inconsistent with paper. Also, why are we mean-scaling? Check shapes)
-                    layout_guided_features = combined_features * layout_tensor.mean(dim=[2, 3]).float()
-
-                    # TODO: Understand why tanh
-                    fused_embed = torch.tanh(layout_guided_features.unsqueeze(1))
-
-                    # Repeats for 77 tokens, because Stable Diffusion requires text condtioning to be of this length...
-                    # NOTE: Is this optimal..? Should we just pad..?
-                    fused_embed = fused_embed.repeat(1, 77, 1)
+                                        
+                    fused_embed = optimized_embed.repeat(1, 77, 1)
 
                     # Generate updated image with Stable Diffusion
                     updated_image = sd_pipeline(
-                        prompt_embeds=fused_embed, # TODO: Why are image embeddings pased as text embeddings...
-                        negative_prompt_embeds=negative_text_embed, # TODO: Why is this passed in...? 
+                        prompt_embeds=fused_embed,
                         image=to_pil_image(sd_image[0].cpu()),
                         strength=strength,
                         guidance_scale=guidance_scale
@@ -155,24 +142,13 @@ def semantic_disentanglement_injection(
                     updated_tensor = ToTensor()(updated_image).unsqueeze(0).to(device).float()
 
                     # Compute LPIPS loss (scales to -1,1)
-                    perc_loss = lpips_model(sd_image.float() * 2 - 1, updated_tensor * 2 - 1).mean()
-
-                    # Get new image embedding, and encoding of positive text (TODO: Can't we compute text embed outside of the loop..)
-                    with torch.no_grad():
-                        updated_embed = clip_model.encode_image(clip_preprocess(updated_image).unsqueeze(0).to(device))
-                        positive_text_clip = clip_model.encode_text(open_clip.tokenize([positive_text]).to(device))
+                    perc_loss = lpips_model(sd_image.float() * 2 - 1, updated_tensor * 2 - 1).mean()                    
 
                     # Compute semantic loss
-                    semantic_loss = 1.0 - F.cosine_similarity(updated_embed, positive_text_clip).mean()
-
-                    # Compute distinctive loss # NOTE: Looks to be an issue here. No distinctive features from the target image (image_embed)
-                    distinctive_loss = F.mse_loss(
-                        siamese_network(updated_embed, mode='distinctive'),
-                        distinctive_features
-                    )
+                    semantic_loss = 1.0 - F.cosine_similarity(optimized_embed, positive_text_clip).mean()
 
                     # Compute total loss
-                    total_loss = perc_loss + 0.5 * semantic_loss + 0.3 * distinctive_loss
+                    total_loss = perc_loss + 0.5 * semantic_loss
 
                 # Backpropagate loss (handle autograd scaler)
                 if scaler is not None:
