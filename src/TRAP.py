@@ -101,18 +101,6 @@ def semantic_disentanglement_injection(
 
         positive_text_clip = clip_model.encode_text(open_clip.tokenize([positive_text]).to(device))
 
-
-    # Generate semantic layout of image with positive text
-    semantic_layout = generate_semantic_layout(
-        image,
-        positive_text_embed.mean(dim=1), # Pools token-wise text embeds
-        image_embed, 
-        layout_generator,
-        segmentation_model,
-        device
-    )
-    layout_tensor = ToTensor()(semantic_layout).unsqueeze(0).to(device)
-
     # Allow image embedding to be optimized
     optimized_embed = image_embed.clone().detach().float().requires_grad_(True)
     optimizer = torch.optim.Adam([optimized_embed], lr=lr)
@@ -144,11 +132,11 @@ def semantic_disentanglement_injection(
                     # Compute LPIPS loss (scales to -1,1)
                     perc_loss = lpips_model(sd_image.float() * 2 - 1, updated_tensor * 2 - 1).mean()                    
 
-                    # Compute semantic loss
-                    semantic_loss = 1.0 - F.cosine_similarity(optimized_embed, positive_text_clip).mean()
+                    # # Compute semantic loss
+                    # semantic_loss = 1.0 - F.cosine_similarity(optimized_embed, positive_text_clip).mean()
 
                     # Compute total loss
-                    total_loss = perc_loss + 0.5 * semantic_loss
+                    total_loss = perc_loss + 0.5 # * semantic_loss
 
                 # Backpropagate loss (handle autograd scaler)
                 if scaler is not None:
@@ -163,23 +151,13 @@ def semantic_disentanglement_injection(
                     optimizer.step()
 
             # After optimization, generate final image and save
-            with torch.no_grad():
-                combined_features, _, _ = siamese_network(
-                    optimized_embed,
-                    positive_text_embed.mean(dim=1).float()
-                )
-                layout_guided_features = combined_features * layout_tensor.mean(dim=[2, 3]).float()
-                fused_embed = torch.tanh(layout_guided_features.unsqueeze(1))
+            with torch.no_grad():                            
                 result = sd_pipeline(
-                    prompt_embeds=fused_embed.repeat(1, 77, 1),
-                    negative_prompt_embeds=negative_text_embed,
+                    prompt_embeds=fused_embed,
+                    # negative_prompt_embeds=negative_text_embed,
                     image=to_pil_image(sd_image[0].cpu()),
                     strength=strength,
                     guidance_scale=guidance_scale
                 ).images[0]
-                layout_overlay = semantic_layout.copy().convert('RGBA')
-                layout_overlay.putalpha(128)
-                result_with_layout = result.copy()
-                result_with_layout.paste(layout_overlay, (0, 0), layout_overlay)
-                results.append((strength, guidance_scale, result.convert('RGB'), result_with_layout))
+                results.append((strength, guidance_scale, result.convert('RGB')))
     return results

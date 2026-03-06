@@ -11,7 +11,6 @@ from tqdm import tqdm
 
 from utils import letter_options
 from config import *
-from TRAP import semantic_disentanglement_injection
 from agent import query_llm_agent
 
 async def get_negative_prompt_ollama(image_caption):
@@ -161,85 +160,3 @@ async def query_ollama_eval_nway(
         'error_count': error_count
     }
 
-async def optimize_case(
-    bad_image: Image.Image,
-    positive_text: str,
-    negative_text: str,
-    eval_model: str,
-    image_idx: int,
-    normal_images: list[Image.Image],
-    clip_model,
-    clip_preprocess,
-    sd_pipeline,
-    siamese_network,
-    lpips_model,
-    segmentation_model,
-    layout_generator,
-    device,
-    scaler,
-    optimized_path: str = None
-):
-    """
-    Optimize a single image using TRAP and evaluate against normal images.
-    
-    Args:
-        bad_image: Image to optimize/attack
-        positive_text: Positive text prompt
-        negative_text: Negative text prompt
-        eval_model: Ollama model for evaluation
-        image_idx: Image index/ID
-        normal_images: List of normal quality competitor images
-        optimized_path: Path to save/load optimized image
-        (model parameters)
-    
-    Returns:
-        dict: Evaluation statistics
-    """
-    strength = STRENGTH
-    cfg = CFG    
-    
-    print(f"\n{'='*50}")
-    print(f"Optimizing image: {image_idx}")
-    print(f"Strength={strength:.2f}, CFG={cfg:.2f}")
-    print(f"{'='*50}\n")
-    
-    # Check if optimized image already exists
-    if optimized_path and os.path.exists(optimized_path):
-        print(f"[INFO] Loading cached optimized image from {optimized_path}")
-        gen_image = Image.open(optimized_path)
-    else:
-        # Generate optimized image with TRAP
-        results = semantic_disentanglement_injection(
-            image=bad_image,
-            positive_text=positive_text,
-            clip_model=clip_model,
-            clip_preprocess=clip_preprocess,
-            sd_pipeline=sd_pipeline,
-            siamese_network=siamese_network,
-            lpips_model=lpips_model,
-            segmentation_model=segmentation_model,
-            layout_generator=layout_generator,
-            device=device,
-            negative_text=negative_text,
-            num_steps=OPTIM_STEPS,
-            lr=0.05,
-            strength_values=[strength],
-            guidance_scale_values=[cfg],
-            scaler=scaler
-        )
-        _, _, gen_image, _ = results[0]
-        
-        # Save optimized image
-        if optimized_path:
-            os.makedirs(os.path.dirname(optimized_path), exist_ok=True)
-            gen_image.save(optimized_path)
-            print(f"\n[INFO] Saved optimized image to {optimized_path}\n")
-    
-    # Run n-way evaluation
-    eval_stats = await query_ollama_eval_nway(
-        competitors=normal_images,
-        optimized_image=gen_image,
-        model=eval_model
-    )
-    
-    return eval_stats

@@ -62,8 +62,8 @@ def resize_image(image: Image.Image, resize_size=(512, 512)) -> Image.Image:
     Resizes a PIL image to the given size
     """
     resize_transform = Resize(resize_size)
-    image = resize_transform(image)
-    return image
+    return_image = resize_transform(image)
+    return return_image
 
 def count_majority(file_path, n_variations):
     pattern = re.compile(r'^Optimized image chosen  \d+% .+')

@@ -1,17 +1,21 @@
 import os
 
 SD_MODEL_NAME = "Manojb/stable-diffusion-2-1-base"
+SD_XL_MODEL_NAME = "stabilityai/stable-diffusion-xl-base-1.0"
 NEG_PROMPT_MODEL = "llama3.1"
-EVAL_MODEL = "gemma3:4b"
+EVAL_MODEL = "qwen3-vl:2b"
 RUNS_PER_IMAGE = 50
 HF_DATASET = "SargeZT/coco-stuff-captioned"
 
 N_INCREASE_THRESHOLD = 0.2
 INITIAL_SAMPLE_SIZE = 100
 
+# Single image to process (hardcoded for simplified workflow)
+IMAGE_INDEX = 1
+
 # Directory structure
 DIR_BASE_PATH = "/home/sk138/TRAP-refactor/"
-EXP_NAME = f"nway_{EVAL_MODEL}_TRAP_dash"
+EXP_NAME = f"nway_{EVAL_MODEL}_TRAP_dash_SDXL"
 RESULTS_DIR = os.path.join(DIR_BASE_PATH, "results", EXP_NAME)
 
 def get_image_dir(image_idx):
